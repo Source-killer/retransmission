@@ -3022,6 +3022,30 @@ TEST_F(TorrentAdminOpsTest, removalFindsTheTorrentsFilesClosed)
 
 // ---
 
+// A binding change ends the fetches, which says nothing about the webseed.
+// Four failures in a row would pause it for two minutes.
+TEST_F(RequestBudgetTest, bindingChangesDoNotPauseAWebseed)
+{
+    auto const server = LoopbackServer::create(TR_AF_INET);
+    if (!server) {
+        GTEST_SKIP() << "IPv4 loopback is unavailable";
+    }
+    auto n_requests = std::atomic<size_t>{};
+    server->setHandler([&n_requests](evhttp_request* const /*request*/) { ++n_requests; }); // never answers
+
+    auto* const tor = startBudgetTorrent("webseed-rebind", server->url());
+    ASSERT_TRUE(waitFor([&n_requests] { return n_requests > 0U; }, MaxWaitMsec));
+
+    for (auto i = 0; i < 4; ++i) {
+        auto const before = n_requests.load();
+        tr_sessionSetBindInterface(session_, TrBindInterfaceBlocked);
+        tr_sessionSetBindInterface(session_, "");
+        ASSERT_TRUE(waitFor([&n_requests, before] { return n_requests > before; }, MaxWaitMsec)) << "change " << i;
+    }
+
+    tr_torrentStop(tor);
+}
+
 TEST_F(RequestBudgetTest, peersResumeOnlyAfterReceivedDataIsWritten)
 {
     auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
@@ -3352,6 +3376,14 @@ TEST_F(RequestBudgetTest, aRefillReachesWebseeds)
     server->setHandler([](evhttp_request* const request) { LoopbackServer::reply(request, 503, "Service Unavailable", {}); });
 
     EXPECT_TRUE(webseedRequestsInARefill(makeBudgetTorrent("refill-webseed.bin", server->url())));
+}
+
+// Each fetch would fail, and the failures would pause the webseed past the next binding change.
+TEST_F(RequestBudgetTest, aWebseedRequestsNothingWhileTheBindingRefusesSockets)
+{
+    auto* const tor = makeBudgetTorrent("webseed-blocked", "http://127.0.0.1:1/");
+    tr_sessionSetBindInterface(session_, TrBindInterfaceBlocked);
+    EXPECT_FALSE(webseedRequestsInARefill(tor));
 }
 
 TEST_F(RequestBudgetTest, aRefillVisitsOnlyTheTorrentsTurnedAway)

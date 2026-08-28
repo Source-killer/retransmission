@@ -321,6 +321,11 @@ public:
             return {};
         }
 
+        // each fetch would fail and count against the webseed
+        if (session->interface_binding().refuses_sockets()) {
+            return {};
+        }
+
         // Prefer to request large, contiguous chunks from webseeds.
         // The actual value of '64' is arbitrary here;
         // we could probably be smarter about this.
@@ -433,7 +438,8 @@ void tr_webseed_task::on_partial_data_fetched(tr_web::FetchResponse const& web_r
     }
 
     auto* const webseed = task->webseed_;
-    webseed->connection_limiter.task_finished(success);
+    // a cancelled fetch says nothing about the webseed
+    webseed->connection_limiter.task_finished(success || cancelled);
 
     if (!success) {
         webseed->on_rejection({ .begin = task->loc_.block, .end = task->blocks.end });
