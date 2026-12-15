@@ -214,8 +214,8 @@ void enable_receive_coalescing([[maybe_unused]] tr_socket_t const sock)
 #endif
 }
 
-// The kernel's wall-clock receive timestamps: the option that turns them on, and the control
-// message that carries one.
+// The kernel's receive timestamps: the option that turns them on, and the control message that
+// carries one.
 #if defined(SO_TIMESTAMPNS) // Linux
 #define TR_RECEIVE_STAMPS
 auto constexpr ReceiveStampOption = SO_TIMESTAMPNS;
@@ -226,6 +226,12 @@ using ReceiveStamp = timespec;
 auto constexpr ReceiveStampOption = SO_TIMESTAMP;
 auto constexpr ReceiveStampType = SCM_TIMESTAMP;
 using ReceiveStamp = timeval;
+#elif defined(UDP_COALESCED_INFO) // Windows, in performance-counter ticks
+#define TR_RECEIVE_STAMPS
+// SO_TIMESTAMP and SIO_TIMESTAMPING in mstcpip.h, declared there only for NTDDI_WIN10_FE and later
+auto constexpr ReceiveStampType = 0x300A;
+auto constexpr ReceiveStampIoctl = _WSAIOW(IOC_VENDOR, 235);
+using ReceiveStamp = UINT64;
 #endif
 
 // Has the kernel stamp each datagram with the time it arrived, for µTP's delay samples; reads
@@ -233,7 +239,18 @@ using ReceiveStamp = timeval;
 // kernel read the wall clock for every packet the host receives, not only ours (netstamp_needed_key).
 void enable_receive_timestamps([[maybe_unused]] tr_socket_t const sock, [[maybe_unused]] bool const utp)
 {
-#ifdef TR_RECEIVE_STAMPS
+#if defined(TR_RECEIVE_STAMPS) && defined(_WIN32)
+    // Only the WSARecvMsg() version of read_datagrams() reads the stamps; a Windows without them
+    // refuses the ioctl. TIMESTAMPING_CONFIG: Flags (TIMESTAMPING_FLAG_RX), TxTimestampsBuffered.
+    struct {
+        ULONG flags;
+        USHORT tx_timestamps_buffered;
+    } config{ 1U, 0U };
+    auto bytes = DWORD{};
+    if (utp) {
+        (void)WSAIoctl(sock, ReceiveStampIoctl, &config, sizeof(config), nullptr, 0, &bytes, nullptr, nullptr);
+    }
+#elif defined(TR_RECEIVE_STAMPS)
     if (utp) {
         int const on = 1;
         (void)setsockopt(sock, SOL_SOCKET, ReceiveStampOption, &on, sizeof(on));
@@ -241,9 +258,9 @@ void enable_receive_timestamps([[maybe_unused]] tr_socket_t const sock, [[maybe_
 #endif
 }
 
-#ifndef _WIN32
-// Turns the kernel's receive timestamps, which are wall-clock time, into times on
-// tr_utp_now_us()'s monotonic clock, with one reading of each clock per batch.
+#if !defined(_WIN32) || defined(TR_RECEIVE_STAMPS)
+// Turns the kernel's receive timestamps, which are wall-clock time (performance-counter ticks on
+// Windows), into times on tr_utp_now_us()'s monotonic clock, with one reading of each clock per batch.
 //
 // Each stamp is converted with the clocks' offset at the time of the read. A wall-clock step
 // or a suspend (CLOCK_REALTIME counts suspended time, steady_clock on Linux does not) between
@@ -258,15 +275,15 @@ public:
     explicit ReceiveClock([[maybe_unused]] evutil_socket_t const sock)
         : now_us_{ tr_utp_now_us() }
         , sock_{ sock }
+#ifdef TR_RECEIVE_STAMPS
+        , real_minus_now_ns_{ stamp_clock_ns() - (static_cast<int64_t>(now_us_) * 1000) }
+#endif
     {
 #ifdef TR_RECEIVE_STAMPS
         // 1 ms: a change this small misdates a datagram by no more than that, against LEDBAT's
         // 100 ms target, and covers the time between the two clock reads
         static auto constexpr MaxOffsetChangeNs = int64_t{ 1000000 };
 
-        auto real = timespec{};
-        (void)clock_gettime(CLOCK_REALTIME, &real);
-        real_minus_now_ns_ = to_ns(real) - (static_cast<int64_t>(now_us_) * 1000);
         auto const emptied = emptied_offset_ns.find(sock_);
         stamps_usable_ = emptied != std::end(emptied_offset_ns) &&
             std::abs(real_minus_now_ns_ - emptied->second) <= MaxOffsetChangeNs;
@@ -279,24 +296,72 @@ public:
         emptied_offset_ns[sock_] = real_minus_now_ns_;
     }
 
+    // When the batch was read: the time for a datagram without a timestamp.
+    [[nodiscard]] uint64_t now_us() const noexcept
+    {
+        return now_us_;
+    }
+
+#ifndef _WIN32
     // When the datagram that `msg` read arrived, never after the batch was read; the read time
     // when it has no stamp or the stamps are unusable.
     [[nodiscard]] uint64_t at([[maybe_unused]] msghdr& msg) const noexcept
     {
 #ifdef TR_RECEIVE_STAMPS
-        for (auto* cmsg = CMSG_FIRSTHDR(&msg); stamps_usable_ && cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        for (auto* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
             if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == ReceiveStampType) {
                 auto stamp = ReceiveStamp{};
                 std::memcpy(&stamp, CMSG_DATA(cmsg), sizeof(stamp));
-                auto const ns = to_ns(stamp) - real_minus_now_ns_;
-                return ns > 0 ? std::min(now_us_, static_cast<uint64_t>(ns / 1000)) : now_us_;
+                return at(stamp);
             }
         }
 #endif
         return now_us_;
     }
+#endif
+
+#ifdef TR_RECEIVE_STAMPS
+    // When a datagram stamped `stamp` arrived, never after the batch was read; the read time when
+    // the stamps are unusable.
+    [[nodiscard]] uint64_t at(ReceiveStamp const& stamp) const noexcept
+    {
+        if (!stamps_usable_) {
+            return now_us_;
+        }
+        auto const ns = to_ns(stamp) - real_minus_now_ns_;
+        return ns > 0 ? std::min(now_us_, static_cast<uint64_t>(ns / 1000)) : now_us_;
+    }
+#endif
 
 private:
+#ifdef TR_RECEIVE_STAMPS
+    // The clock the stamps count on.
+    [[nodiscard]] static int64_t stamp_clock_ns() noexcept
+    {
+#ifdef _WIN32
+        auto count = LARGE_INTEGER{};
+        (void)QueryPerformanceCounter(&count);
+        return to_ns(static_cast<UINT64>(count.QuadPart));
+#else
+        auto real = timespec{};
+        (void)clock_gettime(CLOCK_REALTIME, &real);
+        return to_ns(real);
+#endif
+    }
+#endif
+
+#ifdef _WIN32
+    [[nodiscard]] static int64_t to_ns(UINT64 const ticks) noexcept
+    {
+        static auto const per_second = [] {
+            auto frequency = LARGE_INTEGER{};
+            (void)QueryPerformanceFrequency(&frequency);
+            return static_cast<UINT64>(frequency.QuadPart);
+        }();
+        // in two parts: ticks * 10^9 overflows after 30 minutes of uptime at 10 MHz
+        return static_cast<int64_t>(((ticks / per_second) * 1000000000U) + ((ticks % per_second) * 1000000000U / per_second));
+    }
+#else
     [[nodiscard]] static int64_t to_ns(timespec const& ts) noexcept
     {
         return (static_cast<int64_t>(ts.tv_sec) * 1000000000) + ts.tv_nsec;
@@ -306,6 +371,7 @@ private:
     {
         return (static_cast<int64_t>(tv.tv_sec) * 1000000000) + (static_cast<int64_t>(tv.tv_usec) * 1000);
     }
+#endif
 
     // Per socket, the offset at the last read that emptied it; per thread, as the reads are.
     // A socket that reuses a closed one's number is newer than that read, so the entry holds.
@@ -316,7 +382,9 @@ private:
     int64_t real_minus_now_ns_ = 0;
     bool stamps_usable_ = false;
 };
+#endif
 
+#ifndef _WIN32
 // Room for a UDP_GRO segment size and two receive timestamps: a 32-bit libc with 64-bit time_t
 // adds a 64-bit copy when the kernel (Linux before 5.1) sends a 32-bit time.
 auto constexpr ReadControlSize = CMSG_SPACE(sizeof(int)) + (2 * CMSG_SPACE(sizeof(timespec)));
@@ -508,7 +576,7 @@ bool read_datagrams(evutil_socket_t const s, tr_session* const session)
 
     for (;;) {
         auto from = sockaddr_storage{};
-        alignas(WSACMSGHDR) auto control = std::array<char, WSA_CMSG_SPACE(sizeof(DWORD))>{};
+        alignas(WSACMSGHDR) auto control = std::array<char, WSA_CMSG_SPACE(sizeof(DWORD)) + WSA_CMSG_SPACE(sizeof(UINT64))>{};
         auto data = WSABUF{ .len = static_cast<ULONG>(std::size(buf) - 1U), .buf = reinterpret_cast<char*>(std::data(buf)) };
         auto msg = WSAMSG{};
         msg.name = reinterpret_cast<sockaddr*>(&from);
@@ -519,6 +587,10 @@ bool read_datagrams(evutil_socket_t const s, tr_session* const session)
 
         auto n_read = DWORD{};
         if (recvmsg(s, &msg, &n_read, nullptr, nullptr) != 0) {
+            // See ReceiveClock
+            if (sockerrno == WSAEWOULDBLOCK) {
+                ReceiveClock{ s }.socket_emptied();
+            }
             return got_utp_packet;
         }
         // See the recvmmsg() version of read_datagrams()
@@ -526,16 +598,22 @@ bool read_datagrams(evutil_socket_t const s, tr_session* const session)
             continue;
         }
 
+        auto const clock = ReceiveClock{ s };
+        auto received_us = clock.now_us();
         auto segment_size = static_cast<size_t>(n_read);
         for (auto* cmsg = WSA_CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = WSA_CMSG_NXTHDR(&msg, cmsg)) {
             if (cmsg->cmsg_level == IPPROTO_UDP && cmsg->cmsg_type == UDP_COALESCED_INFO) {
                 auto coalesced_size = DWORD{};
                 std::memcpy(&coalesced_size, WSA_CMSG_DATA(cmsg), sizeof(coalesced_size));
                 segment_size = coalesced_size > 0U ? static_cast<size_t>(coalesced_size) : segment_size;
+            } else if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == ReceiveStampType) {
+                auto stamp = ReceiveStamp{};
+                std::memcpy(&stamp, WSA_CMSG_DATA(cmsg), sizeof(stamp));
+                received_us = clock.at(stamp);
             }
         }
 
-        got_utp_packet |= handle_read(session, std::data(buf), n_read, segment_size, msg.name, msg.namelen, tr_utp_now_us());
+        got_utp_packet |= handle_read(session, std::data(buf), n_read, segment_size, msg.name, msg.namelen, received_us);
     }
 }
 #else

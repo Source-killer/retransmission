@@ -1240,13 +1240,24 @@ TEST_F(UdpTest, routesEachDatagramOfACoalescedReadByItsOwnProtocol)
 // from its arrival: the timestamp difference in the reply leaves out the wait.
 TEST_F(UdpTest, utpDelaySampleLeavesOutTheWaitInTheSocket)
 {
-#if defined(SO_TIMESTAMPNS) || (defined(SO_TIMESTAMP) && !defined(_WIN32))
+#if defined(SO_TIMESTAMPNS) || defined(SO_TIMESTAMP) || defined(UDP_COALESCED_INFO)
     static auto constexpr Wait = std::chrono::milliseconds{ 200 };
     recordMessages();
     auto peer_addr = sockaddr_in{};
     bindReceiver(receivers_.emplace_back(TR_BAD_SOCKET), peer_addr);
     ASSERT_FALSE(HasFatalFailure());
     auto const peer = receivers_.back();
+#ifdef _WIN32
+    // SIO_TIMESTAMPING with TIMESTAMPING_FLAG_RX, as the session asks for it
+    struct {
+        ULONG flags;
+        USHORT tx_timestamps_buffered;
+    } config{ 1U, 0U };
+    auto bytes = DWORD{};
+    if (WSAIoctl(peer, _WSAIOW(IOC_VENDOR, 235), &config, sizeof(config), nullptr, 0, &bytes, nullptr, nullptr) != 0) {
+        GTEST_SKIP() << "no receive timestamps: " << tr_net_strerror(sockerrno);
+    }
+#endif
     auto const to = sessionAddress();
 
     // The session uses the stamps only after a read that emptied its socket.
