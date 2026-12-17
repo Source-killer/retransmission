@@ -1358,9 +1358,10 @@ private:
         Settings const& old_settings);
 
     // Call around apply_network_bindings() when the interface changes. The
-    // first stops every running torrent and flushes the queued "stopped"
-    // announces (see tr_announcer::flushStops()) while the current binding is
-    // in place; the second starts those torrents again on the new one.
+    // first stops every running torrent, flushes the queued "stopped"
+    // announces (see tr_announcer::flushStops()) and removes the port
+    // mappings while the current binding is in place; the second starts
+    // those torrents again on the new one.
     [[nodiscard]] std::vector<tr_torrent*> stop_torrents_for_rebind();
     static void start_torrents_after_rebind(std::vector<tr_torrent*> const& restarting);
 

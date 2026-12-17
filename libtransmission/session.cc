@@ -861,6 +861,9 @@ std::vector<tr_torrent*> tr_session::stop_torrents_for_rebind()
         announcer_->flushStops();
     }
 
+    // the gateway must hear the unmap over the binding that made the mapping
+    port_forwarding_->bind_interface_changing();
+
     return restarting;
 }
 
