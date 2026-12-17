@@ -90,10 +90,11 @@ struct EasyDeleter {
 using easy_unique_ptr = std::unique_ptr<CURL, EasyDeleter>;
 
 struct MultiPoolNode {
-    // TLS sessions and cookies stay with their binding, so a tracker can't link the
-    // addresses of two bindings; a multi made for the same binding after a network
-    // change keeps it. Declared first, so the multi and its cached connections are
-    // cleaned up before the share.
+    // TLS sessions and cookies stay with their binding, so a server can't use them
+    // to link the addresses of two bindings. Trackers can still link them through
+    // the announce key and peer ID. A multi made for the same binding after a
+    // network change keeps the share. Declared first, so the multi and its cached
+    // connections are cleaned up before the share.
     std::shared_ptr<CURLSH> share;
     multi_unique_ptr multi;
     tr_web::BindAddresses bind_addresses;
