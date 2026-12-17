@@ -298,6 +298,26 @@ protected:
         return connection_id;
     }
 
+    static void sendScrapeResponse(
+        tr_announcer_udp& announcer,
+        tau_transaction_t transaction_id,
+        tr_scrape_response const& response,
+        struct sockaddr const* from,
+        socklen_t fromlen)
+    {
+        auto buf = MessageBuffer{};
+        buf.add_uint32(ScrapeAction);
+        buf.add_uint32(transaction_id);
+        buf.add_uint32(response.rows[0].seeders.value_or(-1));
+        buf.add_uint32(response.rows[0].downloads.value_or(-1));
+        buf.add_uint32(response.rows[0].leechers.value_or(-1));
+
+        auto msg = std::vector<uint8_t>{};
+        msg.resize(std::size(buf));
+        buf.to_buf(msg);
+        EXPECT_TRUE(announcer.handle_message(std::data(msg), std::size(msg), from, fromlen));
+    }
+
     struct UdpAnnounceReq {
         uint64_t connection_id = 0;
         uint32_t action = 0; // 1: announce
@@ -429,16 +449,7 @@ TEST_F(AnnouncerUdpTest, canScrape)
     expectEqual(request, info_hashes);
 
     // Have the tracker respond to the request
-    auto buf = MessageBuffer{};
-    buf.add_uint32(ScrapeAction);
-    buf.add_uint32(scrape_transaction_id);
-    buf.add_uint32(expected_response.rows[0].seeders.value_or(-1));
-    buf.add_uint32(expected_response.rows[0].downloads.value_or(-1));
-    buf.add_uint32(expected_response.rows[0].leechers.value_or(-1));
-    auto msg = std::vector<uint8_t>{};
-    msg.resize(std::size(buf));
-    buf.to_buf(msg);
-    EXPECT_TRUE(announcer->handle_message(std::data(msg), std::size(msg), from_ptr, fromlen));
+    sendScrapeResponse(*announcer, scrape_transaction_id, expected_response, from_ptr, fromlen);
 
     // confirm that announcer processed the response
     ASSERT_TRUE(response.has_value());
@@ -478,16 +489,7 @@ TEST_F(AnnouncerUdpTest, reconnectsAfterResetConnections)
         connection_id);
     expectEqual(request, info_hashes);
 
-    auto buf = MessageBuffer{};
-    buf.add_uint32(ScrapeAction);
-    buf.add_uint32(scrape_transaction_id);
-    buf.add_uint32(expected_response.rows[0].seeders.value_or(-1));
-    buf.add_uint32(expected_response.rows[0].downloads.value_or(-1));
-    buf.add_uint32(expected_response.rows[0].leechers.value_or(-1));
-    auto msg = std::vector<uint8_t>{};
-    msg.resize(std::size(buf));
-    buf.to_buf(msg);
-    EXPECT_TRUE(announcer->handle_message(std::data(msg), std::size(msg), from_ptr, fromlen));
+    sendScrapeResponse(*announcer, scrape_transaction_id, expected_response, from_ptr, fromlen);
     ASSERT_TRUE(response.has_value());
 
     // the connection ID is still fresh, but after a reset the
