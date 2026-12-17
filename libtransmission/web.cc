@@ -229,30 +229,12 @@ public:
                 return;
             }
 
-            if (!is_blocked(bind_interface)) {
-                queued_tasks_.emplace_back(*this, std::move(options), std::move(bind_addresses), std::move(bind_interface));
-                queued_tasks_cv_.notify_one();
-                wakeup_multis();
-                return;
-            }
+            queued_tasks_.emplace_back(*this, std::move(options), std::move(bind_addresses), std::move(bind_interface));
         }
-
-        // A deliberate "bind to nothing" setting is refused before curl sees
-        // the request. The callback runs outside tasks_mutex_ because the
-        // mediator may invoke it inline, and a callback that fetches again
-        // would deadlock on the mutex.
-        tr_logAddTrace(fmt::format("Refusing fetch of '{}': interface binding is 'blocked'", options.url));
-        if (options.done_func) {
-            auto response = FetchResponse{};
-            response.request_url = options.url;
-            response.errmsg = "fetch refused: interface binding is 'blocked'";
-            response.user_data = options.done_func_user_data;
-            mediator.run(std::move(options.done_func), std::move(response));
-        }
+        queued_tasks_cv_.notify_one();
+        wakeup_multis();
     }
 
-    // Callable with tasks_mutex_ held: the curl thread also takes
-    // multi_pool_mutex_ after tasks_mutex_, never the other way round.
     void wakeup_multis() const
     {
         auto const lock = std::unique_lock{ multi_pool_mutex_ };
@@ -432,7 +414,7 @@ public:
         tr_web::Impl& impl;
         tr_web::FetchResponse response;
         BindAddresses const bind_addresses;
-        std::optional<std::string> const bind_interface; // never "blocked": fetch() refuses those
+        std::optional<std::string> const bind_interface;
 
     private:
         tr_web::FetchOptions options_;
@@ -962,6 +944,17 @@ public:
 
                 // add queued tasks
                 for (auto& task : queued_tasks_) {
+                    // A deliberate "bind to nothing" setting is refused before curl sees the
+                    // request. It fails here, not in fetch(), so its callback never runs
+                    // before fetch() returns.
+                    if (is_blocked(task.bind_interface)) {
+                        tr_logAddTrace(
+                            fmt::format("Refusing fetch of '{}': interface binding is 'blocked'", task.response.request_url));
+                        task.response.errmsg = "fetch refused: interface binding is 'blocked'";
+                        failed_tasks.push_back(&task);
+                        continue;
+                    }
+
                     // push_multi() first: initEasy() takes the share of the multi the task joins
                     if ((multi_pool_.empty() || network_changed_ || !current_multi_fits(task)) && !push_multi(task)) {
                         task.set_error(CURLE_OUT_OF_MEMORY);
