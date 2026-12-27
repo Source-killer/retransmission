@@ -511,8 +511,9 @@ struct tr_socket_address {
 
 // --- Sockets
 
-// true when the bound interface has an IPv4 address
-[[nodiscard]] bool tr_net_interface_has_ipv4(tr_interface_binding const& binding);
+// the IPv4 router that the bound interface reaches the internet through; nullopt when
+// it has none, and on platforms that can't bind to an interface
+[[nodiscard]] std::optional<tr_address> tr_net_interface_gateway(tr_interface_binding const& binding);
 
 // false, with sockerrno set, when `binding` refuses the socket or the OS does
 [[nodiscard]] bool tr_netSetSocketInterface(tr_socket_t sock, tr_address_type type, tr_interface_binding const& binding);

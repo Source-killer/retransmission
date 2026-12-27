@@ -61,6 +61,9 @@ public:
             return;
         }
 
+        // a search still running would go on over the default route
+        tr_upnpStopDiscovery(upnp_);
+
         // unmap as set_enabled(false) does, but keep the setting
         stopForwarding();
     }
@@ -183,15 +186,16 @@ private:
         auto const& binding = mediator_.interface_binding();
         auto const is_interface_bound = binding.is_set();
 
-        // NAT-PMP asks the default route's gateway, so it can't run while bound to an interface.
+        // NAT-PMP asks one router. Bound, it is the interface's own, and without one there
+        // is nobody to ask. The interface can get another router, e.g. on another Wi-Fi
+        // network. A change of binding drops natpmp_ in bind_interface_changing().
         if (is_interface_bound) {
-            natpmp_.reset();
+            if (auto const gateway = tr_net_interface_gateway(binding);
+                gateway && (!natpmp_ || natpmp_->gateway() != *gateway)) {
+                natpmp_ = std::make_unique<tr_natpmp>(binding, *gateway);
+            }
         } else if (!natpmp_) {
             natpmp_ = std::make_unique<tr_natpmp>();
-        }
-
-        if (upnp_ == nullptr) {
-            upnp_ = tr_upnpInit();
         }
 
         auto const old_state = state();
@@ -211,28 +215,20 @@ private:
             natpmp_state_ = TR_PORT_UNMAPPED;
         }
 
-        // miniupnpc's multicastif accepts an interface name in place of an address.
-        auto const upnp_bindaddr = is_interface_bound ? binding.name : mediator_.incoming_peer_address().display_name();
-        // UPnP runs over a bound interface only while that interface can carry it:
-        // - a binding that refuses every peer socket would get a mapping no peer can use
-        // - miniupnpc fails discovery at once on an interface without an IPv4 address,
-        //   so it would retry on every pulse
-        // Until then UPnP sends nothing at all: even an unmap would reach the gateway over
-        // whatever other route there is. A mapping it holds is forgotten, so it isn't
-        // reported as still forwarded.
-        auto const upnp_can_run = !is_interface_bound || tr_net_interface_has_ipv4(binding);
-        if (upnp_can_run) {
+        // miniupnpc can't bind its sockets to an interface, so a binding turns UPnP off.
+        // bind_interface_changing() removed the mapping that it had before.
+        if (!is_interface_bound) {
+            if (upnp_ == nullptr) {
+                upnp_ = tr_upnpInit();
+            }
+
             upnp_state_ = tr_upnpPulse(
                 upnp_,
                 mediator_.advertised_peer_port(),
                 mediator_.local_peer_port(),
                 is_enabled,
                 do_check,
-                upnp_bindaddr);
-        } else if (upnp_state_ == TR_PORT_MAPPED) {
-            tr_upnpDiscard(upnp_);
-            upnp_ = nullptr;
-            upnp_state_ = TR_PORT_UNMAPPED;
+                mediator_.incoming_peer_address().display_name());
         }
 
         if (auto const new_state = state(); new_state != old_state) {
